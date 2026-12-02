@@ -13,11 +13,8 @@ namespace BrainCloud.Internal
     using System.Collections.Generic;
     using System.Linq;
     using System.Text;
-    using System.Net;
-    using System.Net.Sockets;
-    using System.Threading.Tasks;
 
-    internal sealed class RelayComms
+    internal sealed class RelayComms : IRelayTransportListener, IDirectMeshListener
     {
         #region public consts
         public const int MAX_PACKETSIZE = 1024;
@@ -55,6 +52,10 @@ namespace BrainCloud.Internal
         public RelayComms(BrainCloudClient in_client)
         {
             m_clientRef = in_client;
+            m_channel = new RelayReliableChannel(() => m_clientRef.LoggingEnabled, message => m_clientRef.Log(message));
+            // Cached: converting a method group to a delegate allocates each time, and these run every frame
+            m_sendDelegate = send;
+            m_queueRelayEventDelegate = queueRelayEvent;
         }
 
         /// <summary>
@@ -87,7 +88,7 @@ namespace BrainCloud.Internal
             }
 #endif
             Ping = 999;
-            if (!IsConnected() && m_clientRef.IsAuthenticated())
+            if (!IsConnected() && (m_clientRef.IsAuthenticated() || AssumeAuthenticatedForTests))
             {
                 m_lastRecvTime = m_clientRef.NowMs;
                 m_lastNowMS = m_clientRef.NowMs;
@@ -123,9 +124,10 @@ namespace BrainCloud.Internal
         {
             if (IsConnected())
             {
-                send(buildDisconnectRequest());
+                if (m_mesh != null) m_mesh.SendDisconnect();
+                else send(buildDisconnectRequest());
 
-                m_trackedPacketIds.Clear();
+                m_channel.ClearTrackedPacketIds();
 
                 // disconnect from the client after the client gets to send it out
                 m_queuedForDisconnect = true;
@@ -140,7 +142,28 @@ namespace BrainCloud.Internal
         {
             if (IsConnected())
             {
-                send(buildEndMatchRequest(in_jsonPayload));
+                if (m_mesh != null)
+                {
+                    // The mesh raises END_MATCH locally too, as the relay echoes it
+                    string refusal = m_mesh.EndMatch(in_jsonPayload, m_clientRef.NowMs);
+                    if (refusal != null && refusal.StartsWith(DirectMeshTransport.END_MATCH_TOO_BIG, StringComparison.Ordinal))
+                    {
+                        // Not sent: as with an oversized Send, end the connection and tell the game
+                        m_mesh.SendDisconnect();
+                        disconnect();
+                        queueErrorEvent("Relay: EndMatch not sent: " + refusal);
+                        return;
+                    }
+                    // Otherwise ignored, as the relay ignores END_MATCH from a non-owner
+                    if (refusal != null && m_clientRef.LoggingEnabled)
+                    {
+                        m_clientRef.Log("Relay: EndMatch ignored: " + refusal);
+                    }
+                }
+                else
+                {
+                    send(buildEndMatchRequest(in_jsonPayload));
+                }
 
                 m_endMatchRequested = true;
             }
@@ -152,6 +175,34 @@ namespace BrainCloud.Internal
         public bool IsConnected()
         {
             return m_bIsConnected;
+        }
+
+        /// Test hook: replaces DirectConnector as the source for Connect(DIRECT).
+        internal Func<string, DirectConnection> TakeDirectConnectionForTests { get; set; }
+
+        /// Test hook: receives a direct connection's lobby calls instead of the client.
+        internal Action<ServerCall> LobbyCallsForTests { get; set; }
+
+        /// Test hook: Connect without logging in.
+        internal bool AssumeAuthenticatedForTests { get; set; }
+
+        /// Test hook: overrides this player's RTT connection id.
+        internal string CxIdForTests { get; set; }
+
+        /// Test hook: the current direct connection, if any.
+        internal DirectMeshTransport MeshForTests { get { return m_mesh; } }
+
+        /// The running direct mesh, or null.
+        internal DirectMeshTransport Mesh { get { return m_mesh; } }
+
+        private string myCxId { get { return CxIdForTests ?? m_clientRef.RTTConnectionID; } }
+
+        /// <summary>
+        /// How this client is connecting or connected; INVALID when neither.
+        /// </summary>
+        public RelayConnectionType ConnectionType
+        {
+            get { return m_connectionType; }
         }
 
         public void RegisterRelayCallback(RelayCallback in_callback)
@@ -167,11 +218,168 @@ namespace BrainCloud.Internal
         public void RegisterSystemCallback(RelaySystemCallback in_callback)
         {
             m_registeredSystemCallback = in_callback;
+            // Resend the current DIRECT_STATUS next Update
+            m_lastDirectStatusKey = null;
         }
 
         public void DeregisterSystemCallback()
         {
             m_registeredSystemCallback = null;
+        }
+
+        /// <summary>
+        /// Retries peers lost to silence with this match's keys. False outside a running direct match.
+        /// </summary>
+        public bool ResumeDirect()
+        {
+            return m_mesh != null && m_mesh.Resume(m_clientRef.NowMs);
+        }
+
+        /// How long a left direct match stays resumable.
+        internal const int DIRECT_RESUME_WINDOW_MS = DirectMeshTransport.RESUME_WINDOW_MS;
+
+        /// Test hooks: resume window and keep-mapping interval in place of the defaults.
+        internal int ResumeWindowMsForTests { get; set; }
+        internal int KeepMappingMsForTests { get; set; }
+        internal int KeepMappingsSentForTests { get; private set; }
+
+        /// DIRECT_STATUS to the system callback; off by default.
+        internal bool DirectStatusEnabled
+        {
+            get { return m_directStatusEnabled; }
+            set
+            {
+                m_directStatusEnabled = value;
+                m_lastDirectStatusKey = null;
+            }
+        }
+
+        /// Lobby of a resumable left match, or null.
+        internal string ResumableDirectLobbyId { get { return m_resumeTicket != null ? m_resumeTicket.LobbyId : null; } }
+
+        private void keepResumeTicket(DirectMeshTransport in_mesh)
+        {
+            if (in_mesh.ResumeTicket == null) return;
+            discardResumeTicket();
+            m_resumeTicket = in_mesh.ResumeTicket;
+            m_resumeTicketAtMs = m_clientRef.NowMs;
+            m_resumeKeepMappingMs = m_resumeTicketAtMs;
+        }
+
+        // Drops a kept match: socket and keys
+        private void discardResumeTicket()
+        {
+            if (m_resumeTicket == null) return;
+            try { m_resumeTicket.Socket.Close(); } catch (Exception) { }
+            m_resumeTicket.Session.Clear();
+            m_resumeTicket = null;
+        }
+
+        // Keeps the kept socket's router mapping open while resumable
+        private void keepResumeMappings()
+        {
+            long now = m_clientRef.NowMs;
+            if (now - m_resumeKeepMappingMs < (KeepMappingMsForTests > 0 ? KeepMappingMsForTests : DirectConnector.KEEP_MAPPING_MS)) return;
+            m_resumeKeepMappingMs = now;
+            foreach (DirectPeer peer in m_resumeTicket.Peers)
+            {
+                DirectMeshTransport.SendKeepMapping(m_resumeTicket.Socket, peer.Address);
+                ++KeepMappingsSentForTests;
+            }
+        }
+
+        /// Snapshot for DIRECT_STATUS.
+        internal DirectConnectStatus BuildDirectConnectStatus()
+        {
+            var status = new DirectConnectStatus();
+            NatProbe probe = m_clientRef.DirectConnectProbe;
+            status.Enabled = probe.Enabled;
+            status.NetworkTest = probe.State.ToString();
+            if (probe.LastReport != null)
+            {
+                status.NatMapping = probe.LastReport.Mapping;
+                status.UdpWorks = probe.LastReport.Udp;
+            }
+
+            DirectMeshTransport mesh = m_mesh;
+            if (mesh != null)
+            {
+                status.Stage = DirectConnectStatus.STAGE_CONNECTED;
+                status.LobbyId = mesh.LobbyId;
+                status.LastEvent = mesh.LastNote;
+                status.Peers = mesh.PeerStatuses(m_clientRef.NowMs);
+                return status;
+            }
+
+            DirectConnector connector = m_clientRef.DirectConnector;
+            status.Stage = connector.State == DirectConnector.AttemptState.Connected
+                ? DirectConnectStatus.STAGE_REACHED
+                : connector.State.ToString();
+            status.LobbyId = connector.LobbyId;
+            status.LastEvent = connector.LastNote;
+            status.MsLeft = connector.MsLeft;
+            foreach (DirectPeer peer in connector.Peers)
+            {
+                string state = peer.Reached ? DirectPeerStatus.REACHED : DirectPeerStatus.PUNCHING;
+                status.Peers.Add(new DirectPeerStatus(peer.CxId, peer.NetId, state, peer.Reached ? peer.RoundTripMs : -1, -1));
+            }
+            status.Peers.Sort((a, b) => a.NetId.CompareTo(b.NetId));
+            return status;
+        }
+
+        // DIRECT_STATUS on change, or each second while timers move
+        private void updateDirectConnectStatus()
+        {
+            // Opted-in games only
+            if (m_registeredSystemCallback == null || !m_directStatusEnabled) return;
+            long now = m_clientRef.NowMs;
+            if (m_lastDirectStatusKey != null && now - m_lastDirectStatusCheckMs < DIRECT_STATUS_CHECK_MS) return;
+            m_lastDirectStatusCheckMs = now;
+
+            DirectConnectStatus status = BuildDirectConnectStatus();
+            var key = new System.Text.StringBuilder();
+            key.Append(status.Enabled).Append('|').Append(status.NetworkTest).Append('|').Append(status.NatMapping)
+               .Append('|').Append(status.UdpWorks).Append('|').Append(status.Stage).Append('|').Append(status.LobbyId)
+               .Append('|').Append(status.LastEvent);
+            foreach (DirectPeerStatus peer in status.Peers) key.Append('|').Append(peer.NetId).Append(':').Append(peer.State);
+            string keyText = key.ToString();
+
+            bool timed = status.Stage == DirectConnectStatus.STAGE_GATHERING || status.Stage == DirectConnectStatus.STAGE_PUNCHING ||
+                status.Stage == DirectConnectStatus.STAGE_CONNECTED;
+            if (keyText == m_lastDirectStatusKey && !(timed && now - m_lastDirectStatusFireMs >= DIRECT_STATUS_REFRESH_MS)) return;
+            m_lastDirectStatusKey = keyText;
+            m_lastDirectStatusFireMs = now;
+            queueSystemEvent(directStatusJson(status));
+        }
+
+        private string directStatusJson(DirectConnectStatus in_status)
+        {
+            var json = new Dictionary<string, object>();
+            json[OperationParam.RelaySystemOp.Value] = ServiceOperation.RelayDirectStatus.Value;
+            json[OperationParam.DirectStatusEnabled.Value] = in_status.Enabled;
+            json[OperationParam.DirectStatusNetworkTest.Value] = in_status.NetworkTest;
+            if (in_status.NatMapping != null) json[OperationParam.DirectStatusNatMapping.Value] = in_status.NatMapping;
+            json[OperationParam.DirectStatusUdp.Value] = in_status.UdpWorks;
+            json[OperationParam.DirectStatusStage.Value] = in_status.Stage;
+            if (in_status.LobbyId != null) json[OperationParam.DirectStatusLobbyId.Value] = in_status.LobbyId;
+            json[OperationParam.DirectStatusMsLeft.Value] = in_status.MsLeft;
+            if (in_status.LastEvent != null) json[OperationParam.DirectStatusLastEvent.Value] = in_status.LastEvent;
+            var peers = new List<object>();
+            foreach (DirectPeerStatus peer in in_status.Peers)
+            {
+                var entry = new Dictionary<string, object>();
+                // profileId from the cxId, as other system messages carry it
+                string[] parts = peer.CxId != null ? peer.CxId.Split(':') : new string[0];
+                if (parts.Length == 3) entry[OperationParam.RelaySystemProfileId.Value] = parts[1];
+                entry[OperationParam.RelaySystemCxId.Value] = peer.CxId;
+                entry[OperationParam.RelaySystemNetId.Value] = peer.NetId;
+                entry[OperationParam.DirectStatusPeerState.Value] = peer.State;
+                entry[OperationParam.DirectStatusPeerRttMs.Value] = peer.RoundTripMs;
+                entry[OperationParam.DirectStatusPeerSilentMs.Value] = peer.SilentMs;
+                peers.Add(entry);
+            }
+            json[OperationParam.DirectStatusPeers.Value] = peers;
+            return m_clientRef.SerializeJson(json);
         }
 
         public void QueueError(string message)
@@ -184,8 +392,16 @@ namespace BrainCloud.Internal
             if (!IsConnected()) return;
             if (in_data.Length > MAX_PACKETSIZE)
             {
+                // Tell the other players this one is leaving, rather than let them time it out
+                if (m_mesh != null) m_mesh.SendDisconnect();
                 disconnect();
                 queueErrorEvent("Packet too big: " + in_data.Length.ToString() + " > max " + MAX_PACKETSIZE.ToString());
+                return;
+            }
+
+            if (m_mesh != null)
+            {
+                m_mesh.SendRelay(in_data, in_playerMask, in_reliable, in_ordered, in_channel, m_clientRef.NowMs);
                 return;
             }
 
@@ -198,24 +414,13 @@ namespace BrainCloud.Internal
             if (in_ordered) rh |= ORDERED_BIT;
             rh |= (ushort)((in_channel << 12) & 0x3000);
 
-            // Store inverted player mask
-            ulong playerMask = 0;
-            for (int i = 0, len = (int)MAX_PLAYERS; i < len; ++i)
-            {
-                playerMask |= ((in_playerMask >> (MAX_PLAYERS - i - 1)) & 1) << i;
-            }
-            playerMask = (playerMask << 8) & 0x0000FFFFFFFFFF00;
+            ulong playerMask = EncodePlayerMask(in_playerMask);
 
             // AckId without packet id
             ulong ackIdWithoutPacketId = (((ulong)rh << 48) & 0xFFFF000000000000) | playerMask;
 
             // Packet Id
-            int packetId = 0;
-            if (m_sendPacketId.ContainsKey(ackIdWithoutPacketId))
-            {
-                packetId = m_sendPacketId[ackIdWithoutPacketId];
-            }
-            m_sendPacketId[ackIdWithoutPacketId] = (packetId + 1) & MAX_PACKET_ID;
+            int packetId = m_channel.NextPacketId(ackIdWithoutPacketId);
 
             // Add packet id to the header, then encode
             rh |= (ushort)packetId;
@@ -241,11 +446,23 @@ namespace BrainCloud.Internal
             // UDP, store reliable in send map
             if (in_reliable && m_connectionType == RelayConnectionType.UDP)
             {
-                UDPPacket packet = new UDPPacket(packetData, in_channel, packetId, 0, m_clientRef.NowMs);
-
                 ulong ackId = BitConverter.ToUInt64(ackIdData, 0);
-                m_reliables[ackId] = packet;
+                m_channel.TrackReliable(ackId, packetData, in_channel, packetId, m_clientRef.NowMs);
             }
+        }
+
+        /// <summary>
+        /// Encodes a player mask for the relay header: net id n goes to bit 47 - n, leaving the low
+        /// byte for the sender's net id.
+        /// </summary>
+        internal static ulong EncodePlayerMask(ulong in_playerMask)
+        {
+            ulong playerMask = 0;
+            for (int i = 0, len = (int)MAX_PLAYERS; i < len; ++i)
+            {
+                playerMask |= ((in_playerMask >> (MAX_PLAYERS - i - 1)) & 1) << i;
+            }
+            return (playerMask << 8) & 0x0000FFFFFFFFFF00;
         }
 
         /// <summary>
@@ -255,6 +472,7 @@ namespace BrainCloud.Internal
         {
             m_timeSinceLastPingRequest = 0;
             m_pingInterval = (int)(in_interval * 1000);
+            if (m_mesh != null) m_mesh.PingIntervalMs = m_pingInterval;
         }
 
         public string GetOwnerProfileId()
@@ -312,6 +530,28 @@ namespace BrainCloud.Internal
         /// </summary>
         public void Update()
         {
+            updateDirectConnectStatus();
+
+            // A direct connection that has ended, still delivering END_MATCH
+            if (m_closingMesh != null && !m_closingMesh.UpdateClosing(m_clientRef.NowMs))
+            {
+                keepResumeTicket(m_closingMesh);
+                m_closingMesh = null;
+            }
+            if (m_resumeTicket != null && m_clientRef.NowMs - m_resumeTicketAtMs > (ResumeWindowMsForTests > 0 ? ResumeWindowMsForTests : DIRECT_RESUME_WINDOW_MS))
+            {
+                discardResumeTicket();
+            }
+            if (m_resumeTicket != null) keepResumeMappings();
+
+            // The mesh polls its socket and runs its own peers, pings and resends
+            if (m_mesh != null)
+            {
+                m_mesh.Update(m_clientRef.NowMs);
+                int roundTripMs = m_mesh.RoundTripMs;
+                if (roundTripMs >= 0) Ping = roundTripMs * TimeSpan.TicksPerMillisecond;
+            }
+
             // ** Resend connect request **
             // A UDP client needs to resend that until a confirmation is received that they are connected.
             // A subsequent connection request will just be ignored if already connected.
@@ -337,7 +577,7 @@ namespace BrainCloud.Internal
                 m_timeSinceLastPingRequest += (int)(nowMS - m_lastNowMS);
                 m_lastNowMS = nowMS;
 
-                if (m_timeSinceLastPingRequest >= m_pingInterval)
+                if (m_timeSinceLastPingRequest >= m_pingInterval && m_mesh == null)
                 {
                     m_timeSinceLastPingRequest = 0;
                     ping();
@@ -346,20 +586,10 @@ namespace BrainCloud.Internal
                 // Process reliable resends
                 if (m_connectionType == RelayConnectionType.UDP)
                 {
-                    foreach (var kv in m_reliables)
+                    if (!m_channel.ProcessResends(nowMS, m_sendDelegate))
                     {
-                        UDPPacket packet = kv.Value;
-                        if (nowMS - packet.TimeSinceFirstSend > 10000)
-                        {
-                            disconnect();
-                            queueErrorEvent("Relay disconnected, too many packet lost");
-                            break;
-                        }
-                        if (nowMS - packet.LastTimeSent > packet.TimeInterval)
-                        {
-                            packet.UpdateTimeIntervalSent(nowMS);
-                            send(packet.RawData);
-                        }
+                        disconnect();
+                        queueErrorEvent("Relay disconnected, too many packet lost");
                     }
                 }
             }
@@ -430,6 +660,12 @@ namespace BrainCloud.Internal
                                 m_connectedObj = null;
                                 callback(200, ReasonCodes.RS_ENDMATCH_REQUESTED, buildRSRequestError(evt.message), callbackObj);
                             }
+                            break;
+                        case EventType.MeshSystem:
+                            onSystemMessage(evt.message);
+                            break;
+                        case EventType.MeshRelay:
+                            queueRelayEvent(evt.netId, evt.data);
                             break;
                         case EventType.System:
                             if (m_registeredSystemCallback != null)
@@ -523,35 +759,22 @@ namespace BrainCloud.Internal
 
             m_queuedForDisconnect = false;
 
-            if (m_webSocket != null)
+            m_transport?.Close();
+            m_transport = null;
+
+            if (m_mesh != null)
             {
-                m_webSocket.OnClose -= WebSocket_OnClose;
-                m_webSocket.OnOpen -= Websocket_OnOpen;
-                m_webSocket.OnMessage -= WebSocket_OnMessage;
-                m_webSocket.OnError -= WebSocket_OnError;
-                m_webSocket.Close();
-                m_webSocket = null;
+                // If the match just ended, Update finishes delivering END_MATCH
+                if (m_closingMesh != null) m_closingMesh.CloseNow();
+                // Mid-match: keep what a resume needs
+                DirectMeshTransport mesh = m_mesh;
+                m_mesh = null;
+                if (mesh.Close(m_clientRef.NowMs, true)) m_closingMesh = mesh;
+                else keepResumeTicket(mesh);
             }
-
-            m_tcpStream?.Dispose();
-            m_tcpStream = null;
-
-            if (m_tcpClient != null)
-            {
-                m_tcpClient.Client.Close(0);
-                m_tcpClient.Close();
-                fToSend.Clear();
-            }
-            m_tcpClient = null;
-
-            m_udpClient?.Close();
-            m_udpClient = null;
 
             // cleanup UDP stuff
-            m_sendPacketId.Clear();
-            m_recvPacketId.Clear();
-            m_reliables.Clear();
-            m_orderedReliablePackets.Clear();
+            m_channel.Reset();
         }
 
         /// <summary>
@@ -589,55 +812,14 @@ namespace BrainCloud.Internal
         private bool send(byte[] in_data)
         {
             bool bMessageSent = false;
-            // early return, based on type
-            switch (m_connectionType)
-            {
-                case RelayConnectionType.WEBSOCKET:
-                    {
-                        if (m_webSocket == null)
-                            return bMessageSent;
-                    }
-                    break;
-                case RelayConnectionType.TCP:
-                    {
-                        if (m_tcpClient == null)
-                            return bMessageSent;
-                    }
-                    break;
-                case RelayConnectionType.UDP:
-                    {
-                        if (m_udpClient == null)
-                            return bMessageSent;
-                    }
-                    break;
-                default: break;
-            }
+            if (m_transport == null || !m_transport.CanSend)
+                return bMessageSent;
             // actually do the send
             try
             {
                 byte[] data = appendSizeBytes(in_data);
-                switch (m_connectionType)
-                {
-                    case RelayConnectionType.WEBSOCKET:
-                        {
-                            m_webSocket.SendAsync(data);
-                            bMessageSent = true;
-                        }
-                        break;
-                    case RelayConnectionType.TCP:
-                        {
-                            tcpWrite(data);
-                            bMessageSent = true;
-                        }
-                        break;
-                    case RelayConnectionType.UDP:
-                        {
-                            m_udpClient.SendAsync(data, data.Length);
-                            bMessageSent = true;
-                        }
-                        break;
-                    default: break;
-                }
+                m_transport.Send(data);
+                bMessageSent = true;
             }
             catch (Exception socketException)
             {
@@ -659,67 +841,138 @@ namespace BrainCloud.Internal
             bool sslEnabled = m_connectOptions.ssl;
             string host = m_connectOptions.host;
             int port = m_connectOptions.port;
+            // Connecting again to a lobby whose direct connection is open: it carries on with the new callbacks
+            if (m_connectionType == RelayConnectionType.DIRECT && m_mesh != null && m_mesh.LobbyId == m_connectOptions.lobbyId)
+            {
+                return;
+            }
+            // Connecting again replaces the earlier attempt and drops the events it queued
+            if (m_transport != null || m_mesh != null)
+            {
+                m_transport?.Close();
+                m_transport = null;
+                if (m_mesh != null)
+                {
+                    // Peers have heard from it: tell them it is leaving rather than let them time it out
+                    m_mesh.SendDisconnect();
+                    m_mesh.CloseNow();
+                    m_mesh = null;
+                }
+                lock (m_events)
+                {
+                    m_events.Clear();
+                }
+            }
             switch (m_connectionType)
             {
-                case RelayConnectionType.WEBSOCKET:
+                case RelayConnectionType.DIRECT:
                     {
-                        connectWebSocket(host, port, sslEnabled);
+                        // Take over the socket, keys and peers of the lobby's direct connect attempt; no server
+                        DirectConnection connection = TakeDirectConnectionForTests != null
+                            ? TakeDirectConnectionForTests(m_connectOptions.lobbyId)
+                            : m_clientRef.DirectConnector.TakeConnection(m_connectOptions.lobbyId);
+                        if (connection == null && m_resumeTicket != null && m_resumeTicket.LobbyId == m_connectOptions.lobbyId)
+                        {
+                            // Resume a left match: own socket and keys, no new attempt
+                            connection = m_resumeTicket;
+                            m_resumeTicket = null;
+                        }
+                        else
+                        {
+                            discardResumeTicket();
+                        }
+                        if (connection == null)
+                        {
+                            m_connectionType = RelayConnectionType.INVALID;
+                            queueErrorEvent("Relay: no direct connection for lobby " + (m_connectOptions.lobbyId ?? "(none)") +
+                                ": the lobby's direct connect attempt did not succeed, its ROOM_READY has not arrived, or the connection was already used");
+                            return;
+                        }
+                        initUDPConnection();
+                        m_mesh = new DirectMeshTransport(connection, myCxId, this, m_clientRef, LobbyCallsForTests);
+                        m_mesh.PingIntervalMs = m_pingInterval;
+                        m_mesh.Start(m_clientRef.NowMs);
+                        return;
                     }
+                case RelayConnectionType.WEBSOCKET:
+                    m_transport = new RelayWebSocketTransport(this);
                     break;
                 case RelayConnectionType.TCP:
-                    {
-                        connectTCPAsync(host, port);
-                    }
+                    m_transport = new RelayTcpTransport(this);
                     break;
                 case RelayConnectionType.UDP:
-                    {
-                        connectUDPAsync(host, port);
-                    }
+                    initUDPConnection();
+                    m_transport = new RelayUdpTransport(this);
                     break;
-                default: break;
+                default:
+                    return;
             }
+            m_transport.Connect(host, port, sslEnabled);
         }
 
-        private void WebSocket_OnClose(BrainCloudWebSocket sender, int code, string reason)
+        #region IRelayTransportListener
+        BrainCloudClient IRelayTransportListener.Client
         {
-            if (m_clientRef.LoggingEnabled)
-            {
-                if (m_endMatchRequested)
-                {
-                    m_clientRef.Log("Relay: Connection closed by end match");
-                }
-                else
-                {
-                    m_clientRef.Log("Relay: Connection closed: " + reason);
-                }
-
-            }
-            queueErrorEvent(reason);
+            get { return m_clientRef; }
         }
 
-        private void Websocket_OnOpen(BrainCloudWebSocket accepted)
+        bool IRelayTransportListener.IsRelayConnected
         {
-            if (m_clientRef.LoggingEnabled)
-            {
-                m_clientRef.Log("Relay: Connection established.");
-            }
-            // initial connect call, sets connection requests if not connected
+            get { return m_bIsConnected; }
+        }
+
+        bool IRelayTransportListener.EndMatchRequested
+        {
+            get { return m_endMatchRequested; }
+        }
+
+        void IRelayTransportListener.OnTransportConnected()
+        {
             queueSocketConnectedEvent();
         }
 
-        private void WebSocket_OnMessage(BrainCloudWebSocket sender, byte[] data)
+        void IRelayTransportListener.OnTransportData(byte[] data, int length)
         {
-            queueSocketDataEvent(data, data.Length);
+            queueSocketDataEvent(data, length);
         }
 
-        private void WebSocket_OnError(BrainCloudWebSocket sender, string message)
+        void IRelayTransportListener.OnTransportError(string message)
         {
-            if (m_clientRef.LoggingEnabled)
-            {
-                m_clientRef.Log("Relay Error: " + message);
-            }
             queueErrorEvent(message);
         }
+        #endregion
+
+        #region IDirectMeshListener
+        void IDirectMeshListener.OnMeshSystem(string in_json)
+        {
+            // Via the event loop, after the mesh returns, since handling it can end the connection
+            var evt = new Event();
+            evt.type = EventType.MeshSystem;
+            evt.message = in_json;
+            lock (m_events)
+            {
+                m_events.Add(evt);
+            }
+        }
+
+        void IDirectMeshListener.OnMeshRelay(short in_netId, byte[] in_packet)
+        {
+            // Via the event loop too, so the game sees arrival order: a peer's CONNECT before its data
+            var evt = new Event();
+            evt.type = EventType.MeshRelay;
+            evt.netId = in_netId;
+            evt.data = in_packet;
+            lock (m_events)
+            {
+                m_events.Add(evt);
+            }
+        }
+
+        void IDirectMeshListener.OnMeshError(string in_message)
+        {
+            queueSocketErrorEvent(in_message);
+        }
+        #endregion
 
         private void sendRSMGAck(int rsmgPacketId)
         {
@@ -744,9 +997,8 @@ namespace BrainCloud.Internal
 
         private void onRSMG(byte[] in_data, int in_lengthOfData)
         {
-            int rsmgPacketId = BitConverter.ToUInt16(new byte[2]{
-                                                        BitConverter.IsLittleEndian ? in_data[4] : in_data[3],
-                                                        BitConverter.IsLittleEndian ? in_data[3] : in_data[4]}, 0);
+            // Big-endian on the wire
+            int rsmgPacketId = (in_data[3] << 8) | in_data[4];
 
             if (m_connectionType == RelayConnectionType.UDP)
             {
@@ -787,6 +1039,15 @@ namespace BrainCloud.Internal
             }
 
             string jsonMessage = Encoding.ASCII.GetString(in_data, stringOffset, stringLen);
+            onSystemMessage(jsonMessage);
+        }
+
+        /// <summary>
+        /// A system message from the relay or a direct mesh: updates net ids and owner, then calls
+        /// the game's system callback.
+        /// </summary>
+        private void onSystemMessage(string jsonMessage)
+        {
 #if BC_DEBUG_RELAY_LOGS_ENABLED
             if (m_clientRef.LoggingEnabled)
             {
@@ -795,79 +1056,72 @@ namespace BrainCloud.Internal
 #endif
 
             Dictionary<string, object> parsedDict = (Dictionary<string, object>)JsonReader.Deserialize(jsonMessage);
-            switch (parsedDict["op"] as string)
+            string op = parsedDict[OperationParam.RelaySystemOp.Value] as string;
+            if (op == ServiceOperation.RelayConnect.Value)
             {
-                case "CONNECT":
+                int netId = (int)parsedDict[OperationParam.RelaySystemNetId.Value];
+                string cxId = parsedDict[OperationParam.RelaySystemCxId.Value] as string;
+                m_cxIdToNetId[cxId] = netId;
+                m_netIdToCxId[netId] = cxId;
+                if (cxId == myCxId && !m_bIsConnected)
+                {
+                    m_netId = netId;
+                    m_ownerCxId = parsedDict[OperationParam.RelaySystemOwnerCxId.Value] as string;
+                    m_bIsConnected = true;
+                    m_lastNowMS = m_clientRef.NowMs;
+                    m_resendConnectRequest = false;
+                    queueConnectSuccessEvent(jsonMessage);
+                }
+            }
+            else if (op == ServiceOperation.RelayNetId.Value)
+            {
+                int netId = (int)parsedDict[OperationParam.RelaySystemNetId.Value];
+                string cxId = parsedDict[OperationParam.RelaySystemCxId.Value] as string;
+                m_cxIdToNetId[cxId] = netId;
+                m_netIdToCxId[netId] = cxId;
+
+                int[] packetIdArray = null;
+
+                if (parsedDict.ContainsKey(OperationParam.RelaySystemOrderedPacketIds.Value))
+                {
+                    packetIdArray = parsedDict[OperationParam.RelaySystemOrderedPacketIds.Value] as int[];
+                }
+
+                if (packetIdArray != null)
+                {
+                    for (int channelID = 0; channelID < packetIdArray.Length; channelID++)
                     {
-                        int netId = (int)parsedDict["netId"];
-                        string cxId = parsedDict["cxId"] as string;
-                        m_cxIdToNetId[cxId] = netId;
-                        m_netIdToCxId[netId] = cxId;
-                        if (cxId == m_clientRef.RTTConnectionID && !m_bIsConnected)
+                        int packetID = packetIdArray[channelID];
+                        if (packetID != 0)
                         {
-                            m_netId = netId;
-                            m_ownerCxId = parsedDict["ownerCxId"] as string;
-                            m_bIsConnected = true;
-                            m_lastNowMS = m_clientRef.NowMs;
-                            m_resendConnectRequest = false;
-                            queueConnectSuccessEvent(jsonMessage);
-                        }
-                        break;
-                    }
-                case "NET_ID":
-                    {
-                        int netId = (int)parsedDict["netId"];
-                        string cxId = parsedDict["cxId"] as string;
-                        m_cxIdToNetId[cxId] = netId;
-                        m_netIdToCxId[netId] = cxId;
-
-                        int[] packetIdArray = null;
-
-                        if (parsedDict.ContainsKey("orderedPacketIds"))
-                        {
-                            packetIdArray = parsedDict["orderedPacketIds"] as int[];
-                        }
-
-                        if (packetIdArray != null)
-                        {
-                            for (int channelID = 0; channelID < packetIdArray.Length; channelID++)
+                            m_channel.SetTrackedPacketId(channelID, netId, packetID);
+                            if (m_clientRef.LoggingEnabled)
                             {
-                                int packetID = packetIdArray[channelID];
-                                if (packetID != 0)
-                                {
-                                    m_trackedPacketIds[channelID].Add(netId, packetID);
-                                    if (m_clientRef.LoggingEnabled)
-                                    {
-                                        m_clientRef.Log($"Added tracked packetId {packetID} for netID {netId} at channel {channelID}");
-                                    }
-                                }
+                                m_clientRef.Log($"Added tracked packetId {packetID} for netID {netId} at channel {channelID}");
                             }
                         }
-                        break;
                     }
-                case "MIGRATE_OWNER":
-                    {
-                        m_ownerCxId = parsedDict["cxId"] as string;
-                        break;
-                    }
-                case "DISCONNECT":
-                    {
-                        string cxId = parsedDict["cxId"] as string;
-                        if (cxId == m_clientRef.RTTService.getRTTConnectionID())
-                        {
-                            // We are the one that got disconnected!
-                            disconnect();
-                            queueErrorEvent("Disconnected by server");
-                            return;
-                        }
-                        break;
-                    }
-                case "END_MATCH":
-                    {
-                        m_endMatchRequested = true;
-                        disconnect();
-                        break;
-                    }
+                }
+            }
+            else if (op == ServiceOperation.RelayMigrateOwner.Value)
+            {
+                m_ownerCxId = parsedDict[OperationParam.RelaySystemCxId.Value] as string;
+            }
+            else if (op == ServiceOperation.RelayDisconnect.Value)
+            {
+                string cxId = parsedDict[OperationParam.RelaySystemCxId.Value] as string;
+                if (cxId == m_clientRef.RTTService.getRTTConnectionID())
+                {
+                    // We are the one that got disconnected!
+                    disconnect();
+                    queueErrorEvent("Disconnected by server");
+                    return;
+                }
+            }
+            else if (op == ServiceOperation.RelayEndMatch.Value)
+            {
+                m_endMatchRequested = true;
+                disconnect();
             }
 
             queueSystemEvent(jsonMessage);
@@ -952,176 +1206,32 @@ namespace BrainCloud.Internal
             }
         }
 
-        private bool packetLE(int a, int b)
-        {
-            if (a > PACKET_HIGHER_THRESHOLD && b <= PACKET_LOWER_THRESHOLD)
-            {
-                return true;
-            }
-            if (b > PACKET_HIGHER_THRESHOLD && a <= PACKET_LOWER_THRESHOLD)
-            {
-                return false;
-            }
-            return a <= b;
-        }
-
         private void onRelay(byte[] in_data)
         {
-            ushort rh = BitConverter.ToUInt16(new byte[2]{
-                BitConverter.IsLittleEndian ? in_data[4] : in_data[3],
-                BitConverter.IsLittleEndian ? in_data[3] : in_data[4]}, 0);
-            ushort playerMask0 = BitConverter.ToUInt16(new byte[2]{
-                BitConverter.IsLittleEndian ? in_data[6] : in_data[5],
-                BitConverter.IsLittleEndian ? in_data[5] : in_data[6]}, 0);
-            ushort playerMask1 = BitConverter.ToUInt16(new byte[2]{
-                BitConverter.IsLittleEndian ? in_data[8] : in_data[7],
-                BitConverter.IsLittleEndian ? in_data[7] : in_data[8]}, 0);
-            ushort playerMask2 = BitConverter.ToUInt16(new byte[2]{
-                BitConverter.IsLittleEndian ? in_data[10] : in_data[9],
-                BitConverter.IsLittleEndian ? in_data[9] : in_data[10]}, 0);
-
-            ulong ackId =
-                (((ulong)rh << 48) & 0xFFFF000000000000) |
-                (((ulong)playerMask0 << 32) & 0x0000FFFF00000000) |
-                (((ulong)playerMask1 << 16) & 0x00000000FFFF0000) |
-                (((ulong)playerMask2) & 0x000000000000FFFF);
-            ulong ackIdWithoutPacketId = ackId & 0xF000FFFFFFFFFFFF;
-            bool reliable = ((rh & RELIABLE_BIT) != 0) ? true : false;
-            bool ordered = ((rh & ORDERED_BIT) != 0) ? true : false;
-            int channel = (rh >> 12) & 0x3;
-            int packetId = rh & 0xFFF;
-            byte netId = (byte)(playerMask2 & 0x00FF);
-
-            // Reconstruct ack id without packet id
             if (m_connectionType == RelayConnectionType.UDP)
             {
                 // Ack reliables, always. An ack might have been previously dropped.
-                if (reliable)
+                ushort rh = (ushort)((in_data[3] << 8) | in_data[4]);
+                if ((rh & RELIABLE_BIT) != 0)
                 {
                     sendAck(in_data);
                 }
 
-                if (ordered)
+                if (m_channel.Receive(in_data, m_queueRelayEventDelegate) == RelayReliableChannel.ReceiveOutcome.TooManyOutOfOrder)
                 {
-                    int prevPacketId = MAX_PACKET_ID;
-                    if (m_recvPacketId.ContainsKey(ackIdWithoutPacketId))
-                    {
-                        prevPacketId = m_recvPacketId[ackIdWithoutPacketId];
-                    }
-
-                    if (m_trackedPacketIds.Count > 0 &&
-                        m_trackedPacketIds[channel].ContainsKey(netId))
-                    {
-                        prevPacketId = m_trackedPacketIds[channel][netId];
-                        m_trackedPacketIds[channel].Remove(netId);
-                        if (m_clientRef.LoggingEnabled)
-                        {
-                            m_clientRef.Log($"Found tracked packetId for channel: {channel} netId: {netId} which was {prevPacketId}");
-                        }
-                    }
-
-                    if (reliable)
-                    {
-                        if (packetLE(packetId, prevPacketId))
-                        {
-                            // We already received that packet if it's lower than the last confirmed
-                            // packetId. This must be a duplicate
-#if BC_DEBUG_RELAY_LOGS_ENABLED
-                            if (m_clientRef.LoggingEnabled)
-                            {
-                                m_clientRef.Log("Duplicated packet from " + netId.ToString() + ". got " + packetId.ToString());
-                            }
-#endif
-                            return;
-                        }
-
-                        // Check if it's out of order, then save it for later
-                        if (!m_orderedReliablePackets.ContainsKey(ackIdWithoutPacketId))
-                        {
-                            m_orderedReliablePackets[ackIdWithoutPacketId] = new List<UDPPacket>();
-                        }
-                        List<UDPPacket> orderedReliablePackets = m_orderedReliablePackets[ackIdWithoutPacketId];
-                        if (packetId != ((prevPacketId + 1) & MAX_PACKET_ID))
-                        {
-                            if ((int)orderedReliablePackets.Count > MAX_PACKET_ID_HISTORY)
-                            {
-                                disconnect();
-                                queueErrorEvent("Relay disconnected, too many queued out of order packets.");
-                                return;
-                            }
-
-                            int insertIdx = 0;
-                            for (; insertIdx < (int)orderedReliablePackets.Count; ++insertIdx)
-                            {
-                                var packet = orderedReliablePackets[insertIdx];
-                                if (packet.Id == packetId)
-                                {
-#if BC_DEBUG_RELAY_LOGS_ENABLED
-                                    if (m_clientRef.LoggingEnabled)
-                                    {
-                                        m_clientRef.Log("Duplicated packet from " + netId.ToString() + ". got " + packetId.ToString());
-                                    }
-#endif
-                                    return;
-                                }
-                                if (packetLE(packetId, packet.Id)) break;
-                            }
-                            var newPacket = new UDPPacket(in_data, channel, packetId, netId, m_clientRef.NowMs);
-                            orderedReliablePackets.Insert(insertIdx, newPacket);
-#if BC_DEBUG_RELAY_LOGS_ENABLED
-                            if (m_clientRef.LoggingEnabled)
-                            {
-                                m_clientRef.Log("Queuing out of order reliable from " + netId.ToString() + ". got " + packetId.ToString());
-                            }
-#endif
-                            return;
-                        }
-
-                        // It's in order, queue event
-                        m_recvPacketId[ackIdWithoutPacketId] = packetId;
-                        queueRelayEvent(netId, in_data);
-
-                        // Empty previously queued packets if they follow this one
-                        while (orderedReliablePackets.Count > 0)
-                        {
-                            var packet = orderedReliablePackets[0];
-                            if (packet.Id == ((packetId + 1) & MAX_PACKET_ID))
-                            {
-                                queueRelayEvent(packet.NetId, packet.RawData);
-                                orderedReliablePackets.RemoveAt(0);
-                                packetId = packet.Id;
-                                m_recvPacketId[ackIdWithoutPacketId] = packetId;
-                                continue;
-                            }
-                            break; // Out of order
-                        }
-                        return;
-                    }
-                    else
-                    {
-                        if (packetLE(packetId, prevPacketId))
-                        {
-                            // Just drop out of order packets for unreliables
-#if BC_DEBUG_RELAY_LOGS_ENABLED
-                            if (m_clientRef.LoggingEnabled)
-                            {
-                                m_clientRef.Log("Out of order packet from " + netId.ToString() + ". Expecting " + ((prevPacketId + 1) & MAX_PACKET_ID).ToString() + ", got " + packetId.ToString());
-                            }
-#endif
-                            return;
-                        }
-                        m_recvPacketId[ackIdWithoutPacketId] = packetId;
-                    }
+                    disconnect();
+                    queueErrorEvent("Relay disconnected, too many queued out of order packets.");
                 }
+                return;
             }
 
-            queueRelayEvent(netId, in_data);
+            queueRelayEvent((short)(in_data[10] & 0xFF), in_data);
         }
 
         private void onUDPAcknowledge(byte[] in_data)
         {
             ulong ackId = BitConverter.ToUInt64(in_data, 3);
-            m_reliables.Remove(ackId);
+            m_channel.Acknowledge(ackId);
 
 #if BC_DEBUG_RELAY_LOGS_ENABLED
             if (m_clientRef.LoggingEnabled)
@@ -1131,262 +1241,11 @@ namespace BrainCloud.Internal
 #endif
         }
 
-        private void onUDPRecv(IAsyncResult result)
-        {
-            // this is what had been passed into BeginReceive as the second parameter:
-            try
-            {
-                if (result != null)
-                {
-                    UdpClient udpClient = result.AsyncState as UdpClient;
-                    string host = m_connectOptions.host;
-                    int port = m_connectOptions.port;
-                    IPEndPoint source = new IPEndPoint(IPAddress.Parse(host), port);
-
-                    if (udpClient != null)
-                    {
-                        // get the actual message and fill out the source:
-                        byte[] data = udpClient.EndReceive(result, ref source);
-                        queueSocketDataEvent(data, data.Length);
-                        // schedule the next receive operation once reading is done:
-                        udpClient.BeginReceive(new AsyncCallback(onUDPRecv), udpClient);
-                    }
-                }
-            }
-            catch (Exception e)
-            {
-                // Suppress errors from a socket we intentionally closed (disconnect/end-match).
-                if (!m_bIsConnected) return;
-                queueErrorEvent(e.ToString());
-            }
-        }
-
-        /// <summary>
-        /// Writes the specified message to the stream.
-        /// </summary>
-        /// <param name="message"></param>
-        private void tcpWrite(byte[] message)
-        {
-            // Add this message to the list of message to send. If it's the only one in the
-            // queue, fire up the async events to send it.
-            try
-            {
-                lock (fLock)
-                {
-                    fToSend.Enqueue(message);
-                    if (fToSend.Count >= 1)
-                    {
-                        m_tcpStream.BeginWrite(message, 0, message.Length, tcpFinishWrite, null);
-                    }
-                }
-            }
-            catch (Exception e)
-            {
-                queueErrorEvent(e.ToString());
-            }
-        }
-
-        private void tcpFinishWrite(IAsyncResult result)
-        {
-            try
-            {
-                if (m_tcpStream != null)
-                {
-                    m_tcpStream.EndWrite(result);
-                }
-                lock (fLock)
-                {
-                    // See if there's anything else to send. Note, do not pop the message yet because
-                    // that would indicate its safe to start writing a new message when its not.
-                    if (fToSend.Count > 0 && m_tcpStream != null)
-                    {
-                        // Pop the message we just sent out of the queue
-                        fToSend.Dequeue();
-                        if (fToSend.Count > 0)
-                        {
-                            byte[] final = fToSend.Peek();
-                            m_tcpStream.BeginWrite(final, 0, final.Length, tcpFinishWrite, null);
-                        }
-                    }
-                }
-            }
-            catch (Exception e)
-            {
-                // Suppress errors from a socket we intentionally closed (disconnect/end-match).
-                if (!m_bIsConnected) return;
-                queueErrorEvent(e.ToString());
-            }
-        }
-        private void onTCPReadHeader(IAsyncResult ar)
-        {
-            try
-            {
-                // Read precisely SIZE_OF_HEADER for the length of the following message
-                int read = -1;
-                if (ar != null && m_tcpStream != null)
-                {
-                    read = m_tcpStream.EndRead(ar);
-                }
-                if (read == 0)
-                {
-                    // Suppress "server closed" if we already disconnected (end-match / voluntary close).
-                    if (!m_bIsConnected) return;
-                    queueErrorEvent("Server Closed Connection");
-                    return;
-                }
-
-                if (m_tcpStream != null && read == SIZE_OF_LENGTH_PREFIX_BYTE_ARRAY)
-                {
-                    m_tcpBytesRead = 0;
-                    if (BitConverter.IsLittleEndian)
-                        Array.Reverse(m_tcpHeaderReadBuffer);
-
-                    // from the header that was read, how much should we read after this until the next message ?
-                    m_tcpBytesToRead = BitConverter.ToInt16(m_tcpHeaderReadBuffer, 0);
-                    m_tcpBytesToRead -= SIZE_OF_LENGTH_PREFIX_BYTE_ARRAY;
-
-                    m_tcpStream.BeginRead(m_tcpReadBuffer, 2, m_tcpBytesToRead, onTCPFinishRead, null);
-                }
-            }
-            catch (Exception e)
-            {
-                // Suppress errors from a socket we intentionally closed (disconnect/end-match).
-                if (!m_bIsConnected) return;
-                queueErrorEvent(e.ToString());
-            }
-        }
-        private void onTCPFinishRead(IAsyncResult result)
-        {
-            try
-            {
-                if (m_tcpStream == null) return;
-                // Finish reading from our stream. 0 bytes read means stream was closed
-                int read = m_tcpStream.EndRead(result);
-                if (read == 0)
-                {
-                    // Suppress "server closed" if we already disconnected (end-match / voluntary close).
-                    if (!m_bIsConnected) return;
-                    queueErrorEvent("Server Closed Connection");
-                    return;
-                }
-
-                // Increment the number of bytes we've read. If there's still more to get, get them
-                m_tcpBytesRead += read;
-                if (m_tcpBytesRead < m_tcpBytesToRead)
-                {
-                    //if (m_clientRef.LoggingEnabled)
-                    //{
-                    //m_clientRef.Log("m_tcpBytesRead < m_tcpBuffer.Length " + m_tcpBytesRead + " " + m_tcpBytesToRead);
-                    //}
-                    m_tcpStream.BeginRead(m_tcpReadBuffer, m_tcpBytesRead, m_tcpBytesToRead - m_tcpBytesRead, onTCPFinishRead, null);
-                    return;
-                }
-
-                // Should be exactly the right number read now.
-                if (m_tcpBytesRead != m_tcpBytesToRead)
-                {
-                    queueErrorEvent("Incorrect Bytes Read " + m_tcpBytesRead + " " + m_tcpBytesToRead);
-                    return;
-                }
-
-                // Handle the message
-                queueSocketDataEvent(m_tcpReadBuffer, m_tcpBytesToRead + SIZE_OF_LENGTH_PREFIX_BYTE_ARRAY);
-
-                // read the next header
-                m_tcpBytesToRead = 0;
-
-                m_tcpStream.BeginRead(m_tcpHeaderReadBuffer, 0, SIZE_OF_LENGTH_PREFIX_BYTE_ARRAY, new AsyncCallback(onTCPReadHeader), null);
-            }
-            catch (Exception e)
-            {
-                queueErrorEvent(e.ToString());
-            }
-        }
-
-        private void connectWebSocket(string in_host, int in_port, bool in_sslEnabled)
-        {
-            // A full URL (connectData.secureUrl) is used as given; port is ignored.
-            string url = in_host.Contains("://") ? in_host : (in_sslEnabled ? "wss://" : "ws://") + in_host + ":" + in_port;
-            m_webSocket = new BrainCloudWebSocket(url);
-            m_webSocket.OnClose += WebSocket_OnClose;
-            m_webSocket.OnOpen += Websocket_OnOpen;
-            m_webSocket.OnMessage += WebSocket_OnMessage;
-            m_webSocket.OnError += WebSocket_OnError;
-        }
-
-        private async void connectTCPAsync(string host, int port)
-        {
-            bool success = await Task.Run(async () =>
-            {
-                try
-                {
-                    m_tcpClient = new TcpClient();
-                    m_tcpClient.NoDelay = true;
-                    m_tcpClient.Client.NoDelay = true;
-                    if (m_clientRef.LoggingEnabled)
-                    {
-                        m_clientRef.Log("Starting TCP connect ASYNC " + m_tcpClient.Connected + " s:" + m_tcpClient.Client.Connected);
-                    }
-                    await m_tcpClient.ConnectAsync(host, port);
-                }
-                catch (Exception e)
-                {
-                    queueErrorEvent(e.ToString());
-                    return false;
-                }
-                return true;
-            });
-
-            if (success)
-            {
-                m_tcpStream = m_tcpClient.GetStream();
-                queueSocketConnectedEvent();
-                // read the next header
-                m_tcpBytesToRead = 0;
-                m_tcpStream.BeginRead(m_tcpHeaderReadBuffer, 0, SIZE_OF_LENGTH_PREFIX_BYTE_ARRAY, new AsyncCallback(onTCPReadHeader), null);
-
-                if (m_clientRef.LoggingEnabled)
-                {
-                    m_clientRef.Log("Connected! ASYNC " + m_tcpClient.Connected + " s:" + m_tcpClient.Client.Connected);
-                }
-            }
-        }
-
         private void initUDPConnection()
         {
             // init packet id list
-            m_sendPacketId.Clear();
-            m_recvPacketId.Clear();
-            m_reliables.Clear();
+            m_channel.Reset();
             m_rsmgHistory.Clear();
-            m_orderedReliablePackets.Clear();
-        }
-
-        private void connectUDPAsync(string host, int port)
-        {
-            initUDPConnection();
-
-            Task.Run(() =>
-            {
-                try
-                {
-                    m_udpClient = new UdpClient();
-                    m_udpClient.Client.Connect(host, port);
-                    return true;
-                }
-                catch (Exception e)
-                {
-                    queueErrorEvent(e.ToString());
-                    return false;
-                }
-            }).ContinueWith(task =>
-            {
-                if (task.Result)
-                {
-                    m_udpClient.BeginReceive(new AsyncCallback(onUDPRecv), m_udpClient);
-                    queueSocketConnectedEvent();
-                }
-            });
         }
 
         private void queueConnectSuccessEvent(string jsonString)
@@ -1489,11 +1348,7 @@ namespace BrainCloud.Internal
         private ushort toShortBE(byte[] byteArr)
         {
             var offset = SIZE_OF_LENGTH_PREFIX_BYTE_ARRAY + CONTROL_BYTE_HEADER_LENGTH;
-            bool isLittleEndian = BitConverter.IsLittleEndian;
-            ushort toReturn = BitConverter.ToUInt16(new byte[2] {
-                                                        isLittleEndian ? byteArr[offset + 1] : byteArr[offset + 0],
-                                                        isLittleEndian ? byteArr[offset + 0] : byteArr[offset + 1] }, 0);
-            return toReturn;
+            return (ushort)((byteArr[offset] << 8) | byteArr[offset + 1]);
         }
 
         private RelayConnectOptions m_connectOptions;
@@ -1505,60 +1360,26 @@ namespace BrainCloud.Internal
         private int m_pingInterval = 1000; // one second
         private long m_lastRecvTime;
 
-        private const int MAX_PACKET_ID_HISTORY = 60 * 10; // So we last 10 seconds at 60 fps
-        private const int MAX_RELIABLE_RESEND_INTERVAL = 500;
-        private const int MAX_PACKET_ID = 0xFFF;
-        private const int MAX_CHANNELS = 4;
-        private const int PACKET_LOWER_THRESHOLD = MAX_PACKET_ID * 25 / 100;
-        private const int PACKET_HIGHER_THRESHOLD = MAX_PACKET_ID * 75 / 100;
-
         private string m_ownerCxId = "";
         private Dictionary<string, int> m_cxIdToNetId = new Dictionary<string, int>();
         private Dictionary<int, string> m_netIdToCxId = new Dictionary<int, string>();
         private int m_netId = INVALID_NET_ID;
 
-        // start
-        // different connection types
-        // WebSocket
-        private BrainCloudWebSocket m_webSocket = null;
-        // TCP
-        private TcpClient m_tcpClient = null;
-        private NetworkStream m_tcpStream = null;
-        private byte[] m_tcpReadBuffer = new byte[MAX_PACKETSIZE];
+        // The connection to the relay server, and the reliability layer over it
+        private IRelayTransport m_transport = null;
+        private RelayReliableChannel m_channel;
 
-        // ASync TCP Reads
+        // Replaces the transport and channel above for a direct connection
+        private DirectMeshTransport m_mesh = null;
+        // A direct connection that has ended, still delivering END_MATCH
+        private DirectMeshTransport m_closingMesh = null;
+        private Func<byte[], bool> m_sendDelegate;
+        private Action<short, byte[]> m_queueRelayEventDelegate;
+
         const int SIZE_OF_LENGTH_PREFIX_BYTE_ARRAY = 2;
-        private int m_tcpBytesRead = 0; // the ones already processed
-        private int m_tcpBytesToRead = 0; // the number to finish reading
-        private byte[] m_tcpHeaderReadBuffer = new byte[SIZE_OF_LENGTH_PREFIX_BYTE_ARRAY];
-
-        // ASync TCP Writes
-        private object fLock = new object();
-        private Queue<byte[]> fToSend = new Queue<byte[]>();
-
-        // UDP
-        private UdpClient m_udpClient = null;
 
         // Packet history
         private List<int> m_rsmgHistory = new List<int>();
-        private Dictionary<ulong, int> m_sendPacketId = new Dictionary<ulong, int>();
-        private Dictionary<ulong, int> m_recvPacketId = new Dictionary<ulong, int>();
-        private Dictionary<ulong, UDPPacket> m_reliables = new Dictionary<ulong, UDPPacket>();
-        private Dictionary<ulong, List<UDPPacket>> m_orderedReliablePackets = new Dictionary<ulong, List<UDPPacket>>();
-        /*
-        Tracking packet IDs for each player
-        index of array represents channel ids 0 to 3
-        Dictionary value has the player netId as the key and the tracked packetId as the value
-        Data is structured this way because once it is used to update the client it will then be discarded
-        */
-        private List<Dictionary<int, int>> m_trackedPacketIds = new List<Dictionary<int, int>>()
-        {
-            new Dictionary<int, int>(),
-            new Dictionary<int, int>(),
-            new Dictionary<int, int>(),
-            new Dictionary<int, int>()
-        };
-        // end 
 
         private bool m_queuedForDisconnect = false;
         private bool m_resendConnectRequest = false;
@@ -1584,6 +1405,17 @@ namespace BrainCloud.Internal
 
         private RelayCallback m_registeredRelayCallback = null;
         private RelaySystemCallback m_registeredSystemCallback = null;
+        private string m_lastDirectStatusKey = null;
+        // Left direct match, kept DIRECT_RESUME_WINDOW_MS
+        private DirectConnection m_resumeTicket = null;
+        private long m_resumeTicketAtMs = 0;
+        private long m_resumeKeepMappingMs = 0;
+        private bool m_directStatusEnabled = false;
+        private long m_lastDirectStatusCheckMs = 0;
+        private long m_lastDirectStatusFireMs = 0;
+        // Change check interval, and refresh while timers move
+        private const int DIRECT_STATUS_CHECK_MS = 100;
+        private const int DIRECT_STATUS_REFRESH_MS = 1000;
 
         private enum EventType
         {
@@ -1593,7 +1425,9 @@ namespace BrainCloud.Internal
             ConnectSuccess,
             ConnectFailure,
             Relay,
-            System
+            System,
+            MeshSystem,
+            MeshRelay
         }
 
         private class Event
@@ -1606,30 +1440,6 @@ namespace BrainCloud.Internal
 
         private List<Event> m_events = new List<Event>();
 
-        private class UDPPacket
-        {
-            public UDPPacket(byte[] in_data, int in_channel, int in_packetId, byte in_netId, long in_nowMs)
-            {
-                LastTimeSent = in_nowMs;
-                TimeSinceFirstSend = in_nowMs;
-                TimeInterval = in_channel <= 1 ? 50 : in_channel == 2 ? 150 : 250;// ms
-                RawData = in_data;
-                Id = in_packetId;
-                NetId = in_netId;
-            }
-
-            public void UpdateTimeIntervalSent(long in_nowMs)
-            {
-                LastTimeSent = in_nowMs;
-                TimeInterval = Math.Min((int)(TimeInterval * 1.25f), MAX_RELIABLE_RESEND_INTERVAL);
-            }
-            public long TimeSinceFirstSend { get; private set; }
-            public long LastTimeSent { get; private set; }
-            public int TimeInterval { get; private set; }
-            public byte[] RawData { get; private set; }
-            public int Id { get; private set; }
-            public byte NetId { get; private set; }
-        }
         #endregion
     }
 }
@@ -1643,6 +1453,8 @@ namespace BrainCloud
         WEBSOCKET,
         TCP,
         UDP,
+        /// Peer to peer, without a relay server, once the lobby's direct connect attempt succeeds
+        DIRECT,
 
         MAX
     }

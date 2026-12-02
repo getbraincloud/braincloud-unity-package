@@ -532,6 +532,8 @@ namespace BrainCloud
         public static readonly OperationParam LobbyExtraJson = new OperationParam("extraJson");
         public static readonly OperationParam LobbyTeamCode = new OperationParam("teamCode");
         public static readonly OperationParam LobbyIdentifier = new OperationParam("lobbyId");
+        public static readonly OperationParam LobbyCandidates = new OperationParam("candidates");
+        public static readonly OperationParam LobbyPeers = new OperationParam("peers");
         public static readonly OperationParam LobbyToTeamName = new OperationParam("toTeamCode");
         public static readonly OperationParam LobbySignalData = new OperationParam("signalData");
         public static readonly OperationParam LobbyConnectionId = new OperationParam("cxId");
@@ -595,6 +597,34 @@ namespace BrainCloud
         //global app
         public static readonly OperationParam GlobalAppPropertyNames = new OperationParam("propertyNames");
         public static readonly OperationParam GlobalAppCategories = new OperationParam("categories");
+
+        //rtt
+        public static readonly OperationParam RTTNatInfo = new OperationParam("natInfo");
+
+        //relay system messages
+        public static readonly OperationParam RelaySystemOp = new OperationParam("op");
+        public static readonly OperationParam RelaySystemCxId = new OperationParam("cxId");
+        public static readonly OperationParam RelaySystemNetId = new OperationParam("netId");
+        public static readonly OperationParam RelaySystemOwnerCxId = new OperationParam("ownerCxId");
+        public static readonly OperationParam RelaySystemProfileId = new OperationParam("profileId");
+        public static readonly OperationParam RelaySystemOwnerId = new OperationParam("ownerId");
+        public static readonly OperationParam RelaySystemVersion = new OperationParam("version");
+        public static readonly OperationParam RelaySystemData = new OperationParam("data");
+        public static readonly OperationParam RelaySystemOrderedPacketIds = new OperationParam("orderedPacketIds");
+
+        //relay DIRECT_STATUS
+        public static readonly OperationParam DirectStatusEnabled = new OperationParam("enabled");
+        public static readonly OperationParam DirectStatusNetworkTest = new OperationParam("networkTest");
+        public static readonly OperationParam DirectStatusNatMapping = new OperationParam("natMapping");
+        public static readonly OperationParam DirectStatusUdp = new OperationParam("udp");
+        public static readonly OperationParam DirectStatusStage = new OperationParam("stage");
+        public static readonly OperationParam DirectStatusLobbyId = new OperationParam("lobbyId");
+        public static readonly OperationParam DirectStatusMsLeft = new OperationParam("msLeft");
+        public static readonly OperationParam DirectStatusLastEvent = new OperationParam("lastEvent");
+        public static readonly OperationParam DirectStatusPeers = new OperationParam("peers");
+        public static readonly OperationParam DirectStatusPeerState = new OperationParam("state");
+        public static readonly OperationParam DirectStatusPeerRttMs = new OperationParam("rttMs");
+        public static readonly OperationParam DirectStatusPeerSilentMs = new OperationParam("silentMs");
 
         //campaigns
         public static readonly OperationParam CampaignOptionsJson = new OperationParam("optionsJson");

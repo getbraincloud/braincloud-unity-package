@@ -440,6 +440,7 @@ namespace BrainCloud
 
         // rtt
         public static readonly ServiceOperation RequestClientConnection = new ServiceOperation("REQUEST_CLIENT_CONNECTION");
+        public static readonly ServiceOperation SetNatInfo = new ServiceOperation("SET_NAT_INFO");
 
         // chat
         public static readonly ServiceOperation ChannelConnect = new ServiceOperation("CHANNEL_CONNECT");
@@ -487,6 +488,24 @@ namespace BrainCloud
         public static readonly ServiceOperation GetRegionsForLobbies = new ServiceOperation("GET_REGIONS_FOR_LOBBIES");
         public static readonly ServiceOperation GetLobbyInstances = new ServiceOperation("GET_LOBBY_INSTANCES");
         public static readonly ServiceOperation GetLobbyInstancesWithPingData = new ServiceOperation("GET_LOBBY_INSTANCES_WITH_PING_DATA");
+        public static readonly ServiceOperation SendDirectConnectCandidates = new ServiceOperation("SEND_DIRECT_CONNECT_CANDIDATES");
+        public static readonly ServiceOperation DirectConnectResult = new ServiceOperation("DIRECT_CONNECT_RESULT");
+        public static readonly ServiceOperation RoomKeepAlive = new ServiceOperation("ROOM_KEEP_ALIVE");
+        public static readonly ServiceOperation RoomStopped = new ServiceOperation("ROOM_STOPPED");
+
+        // Lobby events
+        public static readonly ServiceOperation RoomReady = new ServiceOperation("ROOM_READY");
+        public static readonly ServiceOperation DirectConnect = new ServiceOperation("DIRECT_CONNECT");
+        public static readonly ServiceOperation DirectConnectCandidates = new ServiceOperation("DIRECT_CONNECT_CANDIDATES");
+        public static readonly ServiceOperation DirectConnectFailed = new ServiceOperation("DIRECT_CONNECT_FAILED");
+
+        // Relay system messages ("op")
+        public static readonly ServiceOperation RelayConnect = new ServiceOperation("CONNECT");
+        public static readonly ServiceOperation RelayNetId = new ServiceOperation("NET_ID");
+        public static readonly ServiceOperation RelayDisconnect = new ServiceOperation("DISCONNECT");
+        public static readonly ServiceOperation RelayMigrateOwner = new ServiceOperation("MIGRATE_OWNER");
+        public static readonly ServiceOperation RelayEndMatch = new ServiceOperation("END_MATCH");
+        public static readonly ServiceOperation RelayDirectStatus = new ServiceOperation("DIRECT_STATUS");
 
         
         //ItemCatalog
